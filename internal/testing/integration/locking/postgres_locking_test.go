@@ -8,7 +8,7 @@ import (
 	"hash/crc32"
 	"math/rand/v2"
 	"os"
-	"sort"
+	"slices"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -91,11 +91,8 @@ func TestPostgresSessionLocker(t *testing.T) {
 		)
 		ch := make(chan error)
 		var wg sync.WaitGroup
-		for i := 0; i < workers; i++ {
-			wg.Add(1)
-
-			go func() {
-				defer wg.Done()
+		for range workers {
+			wg.Go(func() {
 				ctx := context.Background()
 				conn, err := db.Conn(ctx)
 				require.NoError(t, err)
@@ -112,7 +109,7 @@ func TestPostgresSessionLocker(t *testing.T) {
 				// NOTE, we are not unlocking the lock, because we want to test that the lock is
 				// released when the connection is closed.
 				ch <- locker.SessionLock(ctx, conn)
-			}()
+			})
 		}
 		go func() {
 			wg.Wait()
@@ -165,6 +162,50 @@ func TestPostgresSessionLocker(t *testing.T) {
 		// Check an error is returned when unlocking with a different connection.
 		err = locker.SessionUnlock(ctx, conn2)
 		require.Error(t, err)
+	})
+	t.Run("retries_on_every_call", func(t *testing.T) {
+		// Each call must get the full timeout. Retries that an earlier call used must not decrease
+		// the timeout of a later call.
+		const timeout = 1 * time.Second
+		randomLockID := rand.Int64()
+		ctx := context.Background()
+
+		holder, err := lock.NewPostgresSessionLocker(lock.WithLockID(randomLockID))
+		require.NoError(t, err)
+		holderConn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		require.NoError(t, holder.SessionLock(ctx, holderConn))
+		t.Cleanup(func() {
+			require.NoError(t, holder.SessionUnlock(ctx, holderConn))
+			require.NoError(t, holderConn.Close())
+		})
+
+		waiter, err := lock.NewPostgresSessionLocker(
+			lock.WithLockID(randomLockID),
+			lock.WithLockTimeout(1, 1),   // 1 second timeout
+			lock.WithUnlockTimeout(1, 1), // 1 second timeout
+		)
+		require.NoError(t, err)
+		waiterConn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, waiterConn.Close())
+		})
+
+		for call := 1; call <= 2; call++ {
+			// Another session holds the lock, so the waiter cannot acquire it.
+			start := time.Now()
+			err := waiter.SessionLock(ctx, waiterConn)
+			require.Error(t, err)
+			require.GreaterOrEqual(t, time.Since(start), timeout, "lock call %d", call)
+		}
+		for call := 1; call <= 2; call++ {
+			// The waiter does not hold the lock, so it cannot release it.
+			start := time.Now()
+			err := waiter.SessionUnlock(ctx, waiterConn)
+			require.Error(t, err)
+			require.GreaterOrEqual(t, time.Since(start), timeout, "unlock call %d", call)
+		}
 	})
 }
 
@@ -295,11 +336,9 @@ func TestPostgresProviderLocking(t *testing.T) {
 		})
 		require.NoError(t, g.Wait())
 		require.Equal(t, len(applied), len(sources))
-		sort.Slice(applied, func(i, j int) bool {
-			return applied[i] < applied[j]
-		})
+		slices.Sort(applied)
 		// Each migration should have been applied up exactly once.
-		for i := 0; i < len(sources); i++ {
+		for i := range sources {
 			require.Equal(t, applied[i], sources[i].Version)
 		}
 	})
@@ -397,13 +436,11 @@ func TestPostgresProviderLocking(t *testing.T) {
 		})
 		require.NoError(t, g.Wait())
 		require.Equal(t, len(applied), len(sources))
-		sort.Slice(applied, func(i, j int) bool {
-			return applied[i] < applied[j]
-		})
+		slices.Sort(applied)
 		// Each migration should have been applied down exactly once. Since this is sequential the
 		// applied down migrations should be in reverse order.
-		for i := len(sources) - 1; i >= 0; i-- {
-			require.Equal(t, applied[i], sources[i].Version)
+		for i, source := range slices.Backward(sources) {
+			require.Equal(t, applied[i], source.Version)
 		}
 	})
 }
@@ -428,7 +465,7 @@ func TestPostgresPending(t *testing.T) {
 		t.Helper()
 		var g errgroup.Group
 		boolCh := make(chan bool, workers)
-		for i := 0; i < workers; i++ {
+		for range workers {
 			g.Go(func() error {
 				p, err := goose.NewProvider(goose.DialectPostgres, db, os.DirFS(testDir))
 				require.NoError(t, err)
